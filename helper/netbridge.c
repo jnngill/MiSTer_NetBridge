@@ -29,6 +29,7 @@
  *
  * build: zig cc -target arm-linux-musleabihf -O2 -s -static -o netbridge netbridge.c
  */
+#define _GNU_SOURCE        /* ppoll */
 #include <errno.h>
 #include <fcntl.h>
 #include <net/if.h>
@@ -38,6 +39,7 @@
 #include <linux/if_ether.h>
 #include <linux/if_tun.h>
 #include <linux/ethtool.h>
+#include <linux/filter.h>
 #include <linux/sockios.h>
 #include <poll.h>
 #include <signal.h>
@@ -247,6 +249,63 @@ static int sig_ok(void) {
 	return 1;
 }
 
+/* What eth0 hands the packet socket, decided in the kernel, so frames the
+ * core would not take are never copied out: none at all while no core is
+ * attached; otherwise frames for the guest's MAC, plus broadcast and
+ * multicast as its receive filter says (all of them if it is promiscuous),
+ * never eth0's own outgoing frames. The receive loop still checks each
+ * frame, so a frame queued before a filter change does no harm. */
+static void set_filter(int s, int active, const uint8_t *mac, uint8_t filter) {
+	struct sock_filter f[16];
+	int n = 0;
+	const uint32_t ACC = 0x40000;
+	if (!active) f[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, 0);
+	else if (!(filter & 0x01)) {     /* promiscuous guest: all but eth0's own */
+		f[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF + SKF_AD_PKTTYPE);
+		f[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PACKET_OUTGOING, 1, 0);
+		f[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, ACC);
+		f[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, 0);
+	}
+	else {
+		uint32_t hi = (uint32_t)mac[0] << 24 | mac[1] << 16 | mac[2] << 8 | mac[3];
+		uint32_t lo = (uint32_t)mac[4] << 8 | mac[5];
+		/* jump offsets count from the next instruction */
+		/*  0 */ f[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF + SKF_AD_PKTTYPE);
+		/*  1 */ f[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PACKET_OUTGOING, 9, 0); /* 11 */
+		/*  2 */ f[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0);       /* dst bytes 0-3 */
+		/*  3 */ f[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, hi, 0, 2);            /* 4 / 6 */
+		/*  4 */ f[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 4);       /* dst bytes 4-5 */
+		/*  5 */ f[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, lo, 6, 5);            /* 12 / 11 */
+		/*  6 */ f[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0xFFFFFFFFu, 0, 2);   /* 7 / 9 */
+		/*  7 */ f[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 4);
+		/*  8 */ f[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0xFFFF, 4, 0);        /* 13 / 9 */
+		/*  9 */ f[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 0);
+		/* 10 */ f[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 1, 3, 0);            /* 14 / 11 */
+		/* 11 */ f[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, 0);
+		/* 12 */ f[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, ACC);                       /* the guest's MAC */
+		/* 13 */ f[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, (filter & 0x10) ? ACC : 0);  /* broadcast */
+		/* 14 */ f[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, (filter & 0x20) ? ACC : 0);  /* multicast */
+	}
+	struct sock_fprog prog = { .len = (unsigned short)n, .filter = f };
+	if (setsockopt(s, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof prog) < 0) perror("netbridge: filter");
+}
+
+static void set_promisc(int s, int ifindex, int on) {
+	struct packet_mreq mr = { .mr_ifindex = ifindex, .mr_type = PACKET_MR_PROMISC };
+	setsockopt(s, SOL_PACKET, on ? PACKET_ADD_MEMBERSHIP : PACKET_DROP_MEMBERSHIP, &mr, sizeof mr);
+}
+
+/* generic receive offload: read (val < 0) or set; returns the setting, -1 on error */
+static int gro(int s, const char *ifname, int val) {
+	struct ethtool_value ev = { .cmd = val < 0 ? ETHTOOL_GGRO : ETHTOOL_SGRO, .data = val < 0 ? 0 : (uint32_t)val };
+	struct ifreq ifr;
+	memset(&ifr, 0, sizeof ifr);
+	strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
+	ifr.ifr_data = (void *)&ev;
+	if (ioctl(s, SIOCETHTOOL, &ifr) < 0) return -1;
+	return (int)ev.data;
+}
+
 static uint32_t crc32(const unsigned char *d, int n) {
 	uint32_t c = 0xFFFFFFFFu;
 	for (int i = 0; i < n; i++) {
@@ -278,32 +337,39 @@ int main(int argc, char **argv) {
 	if (!ifindex) { fprintf(stderr, "%s: no such interface\n", ifname); return 1; }
 	struct sockaddr_ll sll = { .sll_family = AF_PACKET, .sll_protocol = htons(ETH_P_ALL), .sll_ifindex = ifindex };
 	if (bind(s, (struct sockaddr *)&sll, sizeof sll) < 0) { perror("bind"); return 1; }
-	struct packet_mreq mr = { .mr_ifindex = ifindex, .mr_type = PACKET_MR_PROMISC };
-	setsockopt(s, SOL_PACKET, PACKET_ADD_MEMBERSHIP, &mr, sizeof mr);
+	/* nothing until a core attaches: no promiscuous mode, no frames copied */
+	set_filter(s, 0, NULL, 0);
+	{
+		/* a burst at line rate must not overflow the queue (4 MB, as root) */
+		int sz = 4 << 20;
+		if (setsockopt(s, SOL_SOCKET, SO_RCVBUFFORCE, &sz, sizeof sz) < 0)
+			setsockopt(s, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
+	}
 	fcntl(s, F_SETFL, O_NONBLOCK);
 	/* Generic receive offload merges TCP segments arriving back to back into
 	 * one frame larger than any the sender sent, and a packet socket gets the
 	 * merged frame: too big for the guest (a DOS stack with a 576-byte MTU
-	 * drops it). Hand over frames as they were on the wire. */
-	{
-		struct ethtool_value ev = { .cmd = ETHTOOL_SGRO, .data = 0 };
-		struct ifreq ifr;
-		memset(&ifr, 0, sizeof ifr);
-		strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
-		ifr.ifr_data = (void *)&ev;
-		if (ioctl(s, SIOCETHTOOL, &ifr) < 0) perror("GRO off");
-	}
+	 * drops it). So it is off while a core is attached, and put back as it
+	 * was afterwards: the MiSTer's own traffic keeps it otherwise. */
+	int gro_was = -1;
 	if (link) host_link_open(ifname);
 	fprintf(stderr, "netbridge: %s, shared area at 0x%08X%s\n", ifname, SHM_PHYS,
 	        tun >= 0 ? ", host link " HOST_IF : "");
 
 	char core[64] = "", prev_core[64] = "";
+	uint8_t f_mac[6] = { 0 }, f_filter = 0;   /* what the kernel filter was built for */
+	long last_work_ms = -1000;
 	int active = 0, legacy = 0, beat_seen = 0, had_sig = 0;
 	uint8_t last_beat = 0;
 	long last_beat_ms = 0, last_name_ms = 0, last_ip_ms = -1000;
 	while (!quit) {
 		struct pollfd p[2] = { { .fd = s, .events = POLLIN }, { .fd = tun, .events = POLLIN } };
-		poll(p, tun >= 0 ? 2 : 1, 1);
+		/* nothing wakes this when the core posts a frame, so look often while
+		 * frames are moving: every 0.1 ms for 20 ms after the last one, then
+		 * every 1 ms; every 10 ms with no core attached */
+		long since = now_ms() - last_work_ms;
+		struct timespec wait = { 0, !active ? 10000000L : since < 20 ? 100000L : 1000000L };
+		ppoll(p, tun >= 0 ? 2 : 1, &wait, NULL);
 		long now = now_ms();
 
 		if (tun >= 0 && now - last_ip_ms >= 1000) {
@@ -341,6 +407,15 @@ int main(int argc, char **argv) {
 		else active = legacy && shm[S_VER] == 1;
 		if (active != was) {
 			if (!active) { qn = 0; set_guest_ip(0); }
+			set_promisc(s, ifindex, active);
+			if (active) {
+				gro_was = gro(s, ifname, -1);
+				if (gro_was > 0 && gro(s, ifname, 0) < 0) perror("GRO off");
+			}
+			else if (gro_was > 0) { gro(s, ifname, gro_was); gro_was = -1; }
+			set_filter(s, active, (const uint8_t *)shm + S_MAC, shm[S_FILTER]);
+			for (int i = 0; i < 6; i++) f_mac[i] = shm[S_MAC + i];
+			f_filter = shm[S_FILTER];
 			if (verbose) fprintf(stderr, "netbridge: area %s (version %d)\n",
 			                     active ? "attached" : "detached", shm[S_VER]);
 		}
@@ -370,6 +445,15 @@ int main(int argc, char **argv) {
 			else while (read(tun, buf, sizeof buf) > 0) {}   /* nobody to take it */
 		}
 		if (!active) continue;
+		{
+			int chg = shm[S_FILTER] != f_filter;
+			for (int i = 0; i < 6; i++) if (shm[S_MAC + i] != f_mac[i]) chg = 1;
+			if (chg) {
+				for (int i = 0; i < 6; i++) f_mac[i] = shm[S_MAC + i];
+				f_filter = shm[S_FILTER];
+				set_filter(s, 1, f_mac, f_filter);
+			}
+		}
 		shm[S_ALIVE] = 0xA5;
 		shm[S_HVER] = HELPER_VER;
 		if (!(shm[S_FLAGS] & 1)) continue;
@@ -387,6 +471,7 @@ int main(int argc, char **argv) {
 				sendto(s, f, len, 0, (struct sockaddr *)&sll, sizeof sll);
 			__sync_synchronize();
 			shm[S_TXDONE] = tx_seq;
+			last_work_ms = now;
 		}
 
 		/* the core wants a frame and one is waiting */
@@ -409,9 +494,12 @@ int main(int argc, char **argv) {
 			for (int i = 0; i < len; i++) b[2 + i] = f[i];
 			__sync_synchronize();
 			shm[S_RXDONE] = rx_req;
+			last_work_ms = now;
 		}
 	}
 	if (active) shm[S_ALIVE] = 0;
+	if (gro_was > 0) gro(s, ifname, gro_was);
+	set_promisc(s, ifindex, 0);
 	set_guest_ip(0);
 	return 0;
 }

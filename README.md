@@ -80,8 +80,14 @@ NetBridge serves the C65 just the same.
   `netbridge.conf` (below). IPv4 only.
 - **Another interface.** Put `NET_IF=eth1` (for example) into
   `/media/fat/Scripts/.config/netbridge/netbridge.conf`.
-- **GRO is turned off.** The helper turns off Generic Receive Offload on the
-  interface. Merged TCP segments are bigger than old network stacks accept.
+- **Only while a core uses it.** With no network core running, the helper
+  takes no frames from the interface at all. While one is attached, a
+  filter in the kernel passes only the frames that core would accept (its
+  own MAC, and broadcast or multicast if it asked for them), the interface
+  is put in promiscuous mode, and Generic Receive Offload is turned off,
+  because merged TCP segments are bigger than old network stacks accept.
+  When the core goes, GRO is set back the way it was. (Helpers before
+  November 2026 left GRO off; it comes back with the next reboot.)
 - **Log.** `/tmp/netbridge.log` shows when a core attaches and detaches.
 
 ## For core developers
