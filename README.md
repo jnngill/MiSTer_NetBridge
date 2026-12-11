@@ -23,6 +23,14 @@ This repository holds both halves:
 | [C65](https://github.com/jnngill/C65_MiSTer) | MEGA65 Ethernet controller | OSD: MEGA65 Extensions |
 | [z486](https://github.com/jnngill/z486_MiSTer) | NE2000 at 300h, IRQ 3 or 9 | OSD: Hardware → NE2000 Network |
 
+On the z486, DOS works with any NE2000 packet driver, e.g. `NE2000 0x60 9 0x300`
+with mTCP. Windows 95 works with its built-in driver: add the adapter
+Novell/Anthem → **NE2000 Compatible** (Enhanced mode driver), and set its I/O
+range (300-31F) and IRQ to match the OSD. Windows needs the z486 build
+[ne2000-20261211w](https://github.com/jnngill/z486_MiSTer/releases/tag/ne2000-20261211w)
+or newer. Both have been tested on hardware with DHCP and ping; DOS has also
+been tested with large downloads.
+
 ## For MiSTer users
 
 ### Install with update_all / Downloader

@@ -99,7 +99,10 @@ netbridge_ddram_arb ddr_arb (
 - **Drivers.**
   - The Crynwr `NE2000` packet driver works with mTCP, WATTCP programs and
     the like, e.g. `NE2000 0x60 3 0x300`.
-  - Windows 9x has its own NE2000 driver.
+  - Windows 95 works with its built-in "NE2000 Compatible" driver (tested
+    on hardware). The driver checks the address PROM for `WW` (or `BB`) in
+    bytes 14-15, read at 1Ch-1Fh. If you change the PROM, keep that marker
+    there, or Windows reports Code 10.
   - Linux uses `ne`, e.g. `modprobe ne io=0x300 irq=3`.
 
 ## Your own network hardware
