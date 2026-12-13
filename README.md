@@ -16,12 +16,18 @@ This repository holds both halves:
 - reusable HDL for core developers: the bridge itself, an NE2000 card built
   on it, and an arbiter for sharing the DDR port.
 
+It also has a second mode for 8-bit machines that have no TCP/IP stack of their
+own. In **socket mode** the helper holds the TCP connections itself, and
+downloads with `curl`. The guest just sends commands ("connect to
+host:port") and moves bytes through ring buffers.
+
 ## Cores that use it
 
 | Core | Network hardware | Turn it on |
 |---|---|---|
 | [C65](https://github.com/jnngill/C65_MiSTer) | MEGA65 Ethernet controller | OSD: MEGA65 Extensions |
 | [z486](https://github.com/jnngill/z486_MiSTer) | NE2000 at 300h, IRQ 3 or 9 | OSD: Hardware → NE2000 Network |
+| [X16](https://github.com/jnngill/X16_Mister) | socket mode, window at $9FC0, BASIC device 2 | OSD: Network ($9FC0), then `NETDRV.PRG` |
 
 On the z486, DOS works with any NE2000 packet driver, e.g. `NE2000 0x60 9 0x300`
 with mTCP. Windows 95 works with its built-in driver: add the adapter
@@ -109,6 +115,10 @@ short:
   turns the shared area into simple TX and RX byte streams.
 - **Sharing DDR:** `netbridge_ddram_arb.sv` shares `DDRAM_*` with a core's
   own DDR traffic.
+- **8-bit cores without a TCP/IP stack:** map `netbridge_window.sv` (eight
+  bytes: a pointer and an auto-increment data port onto the shared area) into
+  the CPU's I/O space, and drive socket mode from guest software
+  ([docs/SOCKETS.md](docs/SOCKETS.md)).
 
 **The protocol:** [docs/PROTOCOL.md](docs/PROTOCOL.md) gives the shared-area
 layout and handshake, if you would rather write your own FPGA side. The C65
@@ -122,10 +132,12 @@ keeps its four RX buffers in the shared area itself.
 | `hdl/netbridge_ne2000.sv` | NE2000 (DP8390, 16K buffer, word-mode data port) on the bridge |
 | `hdl/netbridge_ddram_arb.sv` | shares a `DDRAM_*` port between a core's master and the bridge |
 | `hdl/netbridge_dpram.sv` | the NE2000's buffer RAM |
+| `hdl/netbridge_window.sv` | CPU byte window onto the shared area, for socket mode |
 | `hdl/netbridge.qip` | all of the above for Quartus |
 | `helper/netbridge.c` | the ARM helper (`make` builds it with zig) |
+| `helper/sockets.c` | the helper's socket mode (also builds for a PC as a test server, `make sockets_test`) |
 | `Scripts/netbridge.sh` | install/toggle script and the helper's supervisor |
-| `tests/` | testbench (`sh tests/run.sh`, Icarus Verilog) |
+| `tests/` | testbenches (`sh tests/run.sh`, Icarus Verilog); `sockets_test.py` checks socket mode against the PC build |
 | `tools/make_db.py` | writes `db.json` for Downloader |
 
 **Releasing:** after changing anything in `Scripts/`, run

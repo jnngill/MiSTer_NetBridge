@@ -22,12 +22,14 @@
  *     changed in the last second, since the last core change;
  *   version 1 (the C65 and z486 cores' first releases): the loaded core
  *     (/tmp/CORENAME) is one of those.
+ * An area of version 3 is socket mode (docs/SOCKETS.md, sockets.c): instead
+ * of frames, the guest's TCP connections and downloads, run here.
  *
  * usage: netbridge [-v] [-n] [interface]   (default eth0; runs in the foreground)
  *   -v  log core changes and the area attaching and detaching
  *   -n  no host link (nbhost)
  *
- * build: zig cc -target arm-linux-musleabihf -O2 -s -static -o netbridge netbridge.c
+ * build: zig cc -target arm-linux-musleabihf -O2 -s -static -o netbridge netbridge.c sockets.c
  */
 #define _GNU_SOURCE        /* ppoll */
 #include <errno.h>
@@ -52,10 +54,12 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "sockets.h"
+
 #define SHM_PHYS   0x3FF00000u
 #define SHM_SIZE   0x3000u
 #define QMAX       16
-#define HELPER_VER 2
+#define HELPER_VER 3      /* 3: socket mode */
 
 /* offsets in the shared area */
 #define S_MAGIC   0x00   /* 0xE7, written by the core */
@@ -325,6 +329,7 @@ int main(int argc, char **argv) {
 	}
 	signal(SIGTERM, on_signal);
 	signal(SIGINT, on_signal);
+	signal(SIGPIPE, SIG_IGN);
 
 	int mfd = open("/dev/mem", O_RDWR | O_SYNC);
 	if (mfd < 0) { perror("/dev/mem"); return 1; }
@@ -359,17 +364,20 @@ int main(int argc, char **argv) {
 	char core[64] = "", prev_core[64] = "";
 	uint8_t f_mac[6] = { 0 }, f_filter = 0;   /* what the kernel filter was built for */
 	long last_work_ms = -1000;
-	int active = 0, legacy = 0, beat_seen = 0, had_sig = 0;
+	int active = 0, sockets = 0, legacy = 0, beat_seen = 0, had_sig = 0;
 	uint8_t last_beat = 0;
 	long last_beat_ms = 0, last_name_ms = 0, last_ip_ms = -1000;
 	while (!quit) {
-		struct pollfd p[2] = { { .fd = s, .events = POLLIN }, { .fd = tun, .events = POLLIN } };
+		struct pollfd p[8] = { { .fd = s, .events = POLLIN }, { .fd = tun, .events = POLLIN } };
+		int np = 1;
+		if (tun >= 0) np = 2;
+		if (sockets) np += sk_fds(p + np, 8 - np);
 		/* nothing wakes this when the core posts a frame, so look often while
 		 * frames are moving: every 0.1 ms for 20 ms after the last one, then
 		 * every 1 ms; every 10 ms with no core attached */
 		long since = now_ms() - last_work_ms;
-		struct timespec wait = { 0, !active ? 10000000L : since < 20 ? 100000L : 1000000L };
-		ppoll(p, tun >= 0 ? 2 : 1, &wait, NULL);
+		struct timespec wait = { 0, !active && !sockets ? 10000000L : since < 20 ? 100000L : 1000000L };
+		ppoll(p, (nfds_t)np, &wait, NULL);
 		long now = now_ms();
 
 		if (tun >= 0 && now - last_ip_ms >= 1000) {
@@ -401,10 +409,24 @@ int main(int argc, char **argv) {
 			last_beat = b;
 			had_sig = sig;
 		}
-		int was = active;
-		if (shm[S_MAGIC] != 0xE7) active = 0;
-		else if (shm[S_VER] >= 2) active = beat_seen && sig_ok() && now - last_beat_ms < 1000;
-		else active = legacy && shm[S_VER] == 1;
+		int was = active, served;
+		if (shm[S_MAGIC] != 0xE7) served = 0;
+		else if (shm[S_VER] >= 2) served = beat_seen && sig_ok() && now - last_beat_ms < 1000;
+		else served = legacy && shm[S_VER] == 1;
+		/* version 3 is socket mode: no frames, no eth0 changes */
+		int want_sockets = served && shm[S_VER] == 3;
+		active = served && !want_sockets;
+		if (want_sockets != sockets) {
+			sockets = want_sockets;
+			if (sockets) sk_attach(shm, verbose);
+			else sk_detach();
+			if (verbose) fprintf(stderr, "netbridge: area %s (socket mode)\n", sockets ? "attached" : "detached");
+		}
+		if (sockets) {
+			shm[S_ALIVE] = 0xA5;
+			shm[S_HVER] = HELPER_VER;
+			if (sk_service(now)) last_work_ms = now;
+		}
 		if (active != was) {
 			if (!active) { qn = 0; set_guest_ip(0); }
 			set_promisc(s, ifindex, active);
@@ -497,7 +519,8 @@ int main(int argc, char **argv) {
 			last_work_ms = now;
 		}
 	}
-	if (active) shm[S_ALIVE] = 0;
+	if (active || sockets) shm[S_ALIVE] = 0;
+	if (sockets) sk_detach();
 	if (gro_was > 0) gro(s, ifname, gro_was);
 	set_promisc(s, ifindex, 0);
 	set_guest_ip(0);
