@@ -1,7 +1,7 @@
 {
   "v": 1,
   "db_id": "mister_netbridge",
-  "timestamp": 1797192087,
+  "timestamp": 1797193999,
   "base_files_url": "https://raw.githubusercontent.com/jnngill/MiSTer_NetBridge/main/",
   "files": {
     "Scripts/netbridge.sh": {
@@ -9,8 +9,8 @@
       "size": 4229
     },
     "Scripts/.config/netbridge/netbridge": {
-      "hash": "581228c2eb460a8d3cad0f20a8331cd6",
-      "size": 93964
+      "hash": "0cb1c51154d3d8e1cad1fbf9afdba84a",
+      "size": 94244
     }
   },
   "folders": {

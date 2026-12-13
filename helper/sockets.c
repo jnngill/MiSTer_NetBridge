@@ -338,6 +338,17 @@ static void cmd_httpget(int n, const char *url) {
 		if (nul >= 0) { dup2(nul, 0); dup2(nul, 2); }
 		/* none of the helper's own: the packet socket, /dev/mem, nbhost */
 		for (int i = 3; i < 1024; i++) close(i);
+		/* MiSTer's curl has no CA file configured (and the system bundle is
+		 * old): use Downloader's bundle, which update_all keeps current,
+		 * else the system one */
+		static const char *const ca[] = {
+			"/media/fat/Scripts/.config/downloader/cacert.pem",
+			"/etc/ssl/certs/cacert.pem",
+		};
+		for (int i = 0; i < 2; i++)
+			if (access(ca[i], R_OK) == 0)
+				execlp("curl", "curl", "-sfL", "--connect-timeout", "10",
+				       "--cacert", ca[i], "--", url, (char *)NULL);
 		execlp("curl", "curl", "-sfL", "--connect-timeout", "10", "--", url, (char *)NULL);
 		_exit(127);
 	}
